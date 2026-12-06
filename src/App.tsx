@@ -83,6 +83,8 @@ const INITIAL_HUD: HudSnapshot = {
   hitsLanded: 0,
   autoPilot: false,
   sandwormWarning: false,
+  wrongWay: false,
+  destroyed: false,
   lap: 1,
   totalLaps: 3,
   position: 1,
@@ -126,12 +128,15 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<CameraViewMode>('chase');
   const [muted, setMuted] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [slowMotion, setSlowMotion] = useState(false);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [finishResult, setFinishResult] = useState<{
     bestLapMs: number;
     totalRaceMs: number;
     position: number;
     standings: HudSnapshot['standings'];
+    wrecked?: boolean;
+    wreckReason?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -206,6 +211,7 @@ export default function App() {
       setSelectedTrackId(room.trackId);
       setLaps(room.laps);
       setPaused(false);
+      setSlowMotion(false);
       setFinishResult(null);
       setHud({
         ...INITIAL_HUD,
@@ -249,6 +255,7 @@ export default function App() {
       if (overrideTrackId) setSelectedTrackId(overrideTrackId);
       setRaceMode('singleplayer');
       setPaused(false);
+      setSlowMotion(false);
       setFinishResult(null);
       setHud({
         ...INITIAL_HUD,
@@ -266,6 +273,7 @@ export default function App() {
   const handleRaceAgain = useCallback(() => {
     audioEngine.unlock();
     setPaused(false);
+    setSlowMotion(false);
     setFinishResult(null);
     setHud({
       ...INITIAL_HUD,
@@ -280,6 +288,7 @@ export default function App() {
   const handleExitToGarage = useCallback(() => {
     setInRace(false);
     setPaused(false);
+    setSlowMotion(false);
     setFinishResult(null);
     if (raceMode === 'multiplayer') {
       setActiveTab('multiplayer');
@@ -304,24 +313,32 @@ export default function App() {
     setPaused((prev) => !prev);
   }, []);
 
+  const handleToggleSlowMotion = useCallback(() => {
+    setSlowMotion((prev) => !prev);
+  }, []);
+
   const handleRaceFinish = useCallback(
     (result: {
       bestLapMs: number;
       totalRaceMs: number;
       position: number;
       standings: HudSnapshot['standings'];
+      wrecked?: boolean;
+      wreckReason?: string;
     }) => {
       setFinishResult(result);
-      void network.submitLeaderboard({
-        trackId: selectedTrackId,
-        driverName: driverName || 'Driver',
-        chassis: vehicleConfig.chassis,
-        vehicleSummary: formatVehicleSummary(vehicleConfig),
-        bestLapMs: result.bestLapMs,
-        totalRaceMs: result.totalRaceMs,
-        laps,
-        mode: raceMode,
-      });
+      if (!result.wrecked) {
+        void network.submitLeaderboard({
+          trackId: selectedTrackId,
+          driverName: driverName || 'Driver',
+          chassis: vehicleConfig.chassis,
+          vehicleSummary: formatVehicleSummary(vehicleConfig),
+          bestLapMs: result.bestLapMs,
+          totalRaceMs: result.totalRaceMs,
+          laps,
+          mode: raceMode,
+        });
+      }
     },
     [network, selectedTrackId, driverName, vehicleConfig, laps, raceMode]
   );
@@ -351,6 +368,7 @@ export default function App() {
         raceSessionId={raceSessionId}
         cameraMode={cameraMode}
         paused={paused}
+        slowMotion={slowMotion}
         multiplayerRoom={network.currentRoom}
         clientId={network.clientId}
         multiplayerCountdown={network.countdownValue}
@@ -363,6 +381,7 @@ export default function App() {
         onRaceFinish={handleRaceFinish}
         onCycleCamera={handleCycleCamera}
         onTogglePause={handleTogglePause}
+        onToggleSlowMotion={handleToggleSlowMotion}
       />
 
       {/* Real-time Leaderboard Record Notification */}
@@ -591,11 +610,13 @@ export default function App() {
           cameraMode={cameraMode}
           muted={muted}
           paused={paused}
+          slowMotion={slowMotion}
           finishResult={finishResult}
           touchInputRef={touchInputRef}
           onCycleCamera={handleCycleCamera}
           onToggleMute={handleToggleMute}
           onTogglePause={handleTogglePause}
+          onToggleSlowMotion={handleToggleSlowMotion}
           onRaceAgain={handleRaceAgain}
           onExitToGarage={handleExitToGarage}
         />

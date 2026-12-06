@@ -169,7 +169,7 @@ export const TRACKS: TrackMeta[] = [
     lengthMeters: 1014,
     defaultLaps: 3,
     description:
-      'A 1014m deep-desert run through towering dunes lined with desert wisdom. Watch for breaching sandworms—or shoot them for Spice Nitro.',
+      'A 1014m deep-desert run through towering dunes lined with desert wisdom. Watch for breaching sandworms—or hit Turbo straight into the Turn 2 dune for a secret shortcut.',
     roadWidth: 19,
     skyColor: '#dca060',
     fogColor: '#d49558',
@@ -185,6 +185,11 @@ export const TRACKS: TrackMeta[] = [
     hasDunes: true,
     hasSandworm: true,
     boostProgressPoints: [0.21, 0.54, 0.83],
+    shortcut: {
+      entryProgress: 0.245,
+      exitProgress: 0.435,
+      halfWidth: 12.0,
+    },
     roadSigns: [
       { progress: 0.08, side: 1, quote: 'Go Trike' },
       { progress: 0.23, side: -1, quote: 'go Simplo' },

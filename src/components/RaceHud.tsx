@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Camera,
   Crosshair,
+  Gauge,
   Navigation,
   Pause,
   Play,
@@ -23,16 +24,20 @@ interface RaceHudProps {
   cameraMode: CameraViewMode;
   muted: boolean;
   paused: boolean;
+  slowMotion: boolean;
   finishResult: {
     bestLapMs: number;
     totalRaceMs: number;
     position: number;
     standings: HudSnapshot['standings'];
+    wrecked?: boolean;
+    wreckReason?: string;
   } | null;
   touchInputRef: React.MutableRefObject<TouchInputState>;
   onCycleCamera: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
+  onToggleSlowMotion: () => void;
   onRaceAgain: () => void;
   onExitToGarage: () => void;
 }
@@ -44,11 +49,13 @@ export const RaceHud: React.FC<RaceHudProps> = ({
   cameraMode,
   muted,
   paused,
+  slowMotion,
   finishResult,
   touchInputRef,
   onCycleCamera,
   onToggleMute,
   onTogglePause,
+  onToggleSlowMotion,
   onRaceAgain,
   onExitToGarage,
 }) => {
@@ -98,11 +105,34 @@ export const RaceHud: React.FC<RaceHudProps> = ({
             <span className="text-zinc-400">· Line Assist &amp; Track Limits</span>
           </div>
         )}
+
+        {slowMotion && (
+          <div className="inline-flex items-center gap-2 self-start px-3 py-1 rounded-lg bg-[#0e1118]/90 border border-cyan-400/60 text-xs text-cyan-300">
+            <Gauge className="w-3.5 h-3.5 shrink-0" />
+            <span className="font-semibold">Slow Motion</span>
+            <span className="text-zinc-400">· 0.2x Speed (5x slower)</span>
+          </div>
+        )}
       </div>
 
       {/* Top-Right Minimap & Action Controls */}
       <div className="absolute top-4 right-4 flex flex-col items-end gap-2">
         <div className="flex items-center gap-2 pointer-events-auto">
+          <button
+            type="button"
+            onClick={onToggleSlowMotion}
+            title="Toggle Slow Motion 0.2x (T)"
+            aria-pressed={slowMotion}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded-lg transition-colors cursor-pointer ${
+              slowMotion
+                ? 'bg-cyan-500 text-zinc-950 border-cyan-300 shadow-lg shadow-cyan-500/25'
+                : 'text-zinc-200 bg-[#0e1118]/90 border-white/12 hover:bg-[#171c26]'
+            }`}
+          >
+            <Gauge className="w-3.5 h-3.5" />
+            <span>{slowMotion ? 'Slow-Mo 0.2x' : 'Slow-Mo'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onCycleCamera}
@@ -175,6 +205,16 @@ export const RaceHud: React.FC<RaceHudProps> = ({
           <span className="font-semibold text-orange-300">Sandworm Crossing Ahead</span>
           <span className="hidden sm:inline text-zinc-300">
             · Avoid collision or shoot for Spice Nitro
+          </span>
+        </div>
+      )}
+
+      {hud.wrongWay && !hud.destroyed && !finishResult && (
+        <div className="absolute top-36 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-red-950/92 border border-red-500/80 text-xs shadow-lg">
+          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+          <span className="font-bold tracking-wide text-red-200">WRONG WAY</span>
+          <span className="hidden sm:inline text-red-300">
+            · Head-on collision will destroy both vehicles
           </span>
         </div>
       )}
@@ -302,6 +342,8 @@ export const RaceHud: React.FC<RaceHudProps> = ({
         <span className="text-zinc-600" aria-hidden="true">·</span>
         <span>C Camera</span>
         <span className="text-zinc-600" aria-hidden="true">·</span>
+        <span>T Slow-Mo</span>
+        <span className="text-zinc-600" aria-hidden="true">·</span>
         <span>R Reset</span>
       </div>
 
@@ -418,22 +460,44 @@ export const RaceHud: React.FC<RaceHudProps> = ({
           <div className="w-[min(560px,94vw)] bg-[#0e1118] border border-white/15 rounded-xl p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-4 pb-4 mb-4 border-b border-white/10">
               <div>
-                <div className="text-xs text-amber-400 font-semibold">Checkered Flag</div>
+                <div
+                  className={`text-xs font-semibold ${
+                    finishResult.wrecked ? 'text-red-400' : 'text-amber-400'
+                  }`}
+                >
+                  {finishResult.wrecked ? 'Wrong-Way Collision · Race Over' : 'Checkered Flag'}
+                </div>
                 <h2 className="font-display text-3xl font-bold text-white mt-0.5">
-                  Finished P{finishResult.position}
+                  {finishResult.wrecked
+                    ? 'Both Vehicles Exploded'
+                    : `Finished P${finishResult.position}`}
                 </h2>
                 <p className="text-xs text-zinc-400 mt-1">
-                  {track.name} · Submitted to real-time online leaderboards
+                  {finishResult.wrecked
+                    ? `${finishResult.wreckReason ?? 'Head-on wrong-way crash'} · ${track.name}`
+                    : `${track.name} · Submitted to real-time online leaderboards`}
                 </p>
               </div>
               <div className="text-right font-mono-tabular">
-                <div className="text-[11px] text-zinc-400">Best Lap</div>
-                <div className="text-lg font-bold text-amber-400">
-                  {formatRaceTime(finishResult.bestLapMs)}
-                </div>
-                <div className="text-[11px] text-zinc-400 mt-1">
-                  Total {formatRaceTime(finishResult.totalRaceMs)}
-                </div>
+                {finishResult.wrecked ? (
+                  <>
+                    <div className="text-[11px] text-zinc-400">Outcome</div>
+                    <div className="text-lg font-bold text-red-400">DNF</div>
+                    <div className="text-[11px] text-zinc-400 mt-1">
+                      Time {formatRaceTime(finishResult.totalRaceMs)}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-[11px] text-zinc-400">Best Lap</div>
+                    <div className="text-lg font-bold text-amber-400">
+                      {formatRaceTime(finishResult.bestLapMs)}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-1">
+                      Total {formatRaceTime(finishResult.totalRaceMs)}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
 
@@ -442,14 +506,20 @@ export const RaceHud: React.FC<RaceHudProps> = ({
                 <div
                   key={s.id}
                   className={`flex items-center justify-between px-3.5 py-2.5 rounded-lg border text-xs ${
-                    s.isPlayer
-                      ? 'bg-amber-500/12 border-amber-500/50 text-white'
-                      : 'bg-[#141822] border-white/8 text-zinc-300'
+                    s.wrecked
+                      ? 'bg-red-500/12 border-red-500/45 text-red-100'
+                      : s.isPlayer
+                        ? 'bg-amber-500/12 border-amber-500/50 text-white'
+                        : 'bg-[#141822] border-white/8 text-zinc-300'
                   }`}
                 >
                   <div className="flex items-center gap-3">
-                    <span className="font-mono-tabular font-bold w-5 text-amber-400">
-                      P{s.position}
+                    <span
+                      className={`font-mono-tabular font-bold w-5 ${
+                        s.wrecked ? 'text-red-400' : 'text-amber-400'
+                      }`}
+                    >
+                      {s.wrecked ? 'KO' : `P${s.position}`}
                     </span>
                     <span
                       className="w-3 h-3 rounded-sm"
@@ -460,8 +530,16 @@ export const RaceHud: React.FC<RaceHudProps> = ({
                       {s.isBot ? ' (AI)' : ''}
                     </span>
                   </div>
-                  <div className="font-mono-tabular text-zinc-300">
-                    {s.bestLapMs ? `Best ${formatRaceTime(s.bestLapMs)}` : 'Racing'}
+                  <div
+                    className={`font-mono-tabular ${
+                      s.wrecked ? 'text-red-400 font-semibold' : 'text-zinc-300'
+                    }`}
+                  >
+                    {s.wrecked
+                      ? 'DESTROYED'
+                      : s.bestLapMs
+                        ? `Best ${formatRaceTime(s.bestLapMs)}`
+                        : 'Racing'}
                   </div>
                 </div>
               ))}

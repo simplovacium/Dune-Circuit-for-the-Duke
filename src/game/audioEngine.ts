@@ -332,6 +332,84 @@ export class RacingAudioEngine {
     setTimeout(() => this.playTone(640, 0.18, 'sine', 0.09), 150);
   }
 
+  public playEpicExplosion(): void {
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx) return;
+
+    const now = this.ctx.currentTime;
+
+    // 1. Massive shockwave sub-bass boom
+    const subOsc = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(105, now);
+    subOsc.frequency.exponentialRampToValueAtTime(24, now + 0.95);
+    subGain.gain.setValueAtTime(0.45, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 1.05);
+    subOsc.connect(subGain);
+    subGain.connect(this.ctx.destination);
+    subOsc.start(now);
+    subOsc.stop(now + 1.08);
+
+    // 2. Heavy metallic impact crunch
+    const crunchOsc = this.ctx.createOscillator();
+    const crunchGain = this.ctx.createGain();
+    crunchOsc.type = 'sawtooth';
+    crunchOsc.frequency.setValueAtTime(215, now);
+    crunchOsc.frequency.exponentialRampToValueAtTime(42, now + 0.42);
+    crunchGain.gain.setValueAtTime(0.28, now);
+    crunchGain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+    crunchOsc.connect(crunchGain);
+    crunchGain.connect(this.ctx.destination);
+    crunchOsc.start(now);
+    crunchOsc.stop(now + 0.48);
+
+    // 3. Long fireball roar / debris blast (filtered noise)
+    const blastLen = Math.floor(this.ctx.sampleRate * 1.55);
+    const blastBuf = this.ctx.createBuffer(1, blastLen, this.ctx.sampleRate);
+    const data = blastBuf.getChannelData(0);
+    for (let i = 0; i < blastLen; i++) {
+      const env = Math.pow(1 - i / blastLen, 1.35);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = blastBuf;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(3200, now);
+    lp.frequency.exponentialRampToValueAtTime(140, now + 1.45);
+    lp.Q.value = 1.4;
+
+    const noiseGain = this.ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.42, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 1.52);
+
+    noise.connect(lp);
+    lp.connect(noiseGain);
+    noiseGain.connect(this.ctx.destination);
+    noise.start(now);
+    noise.stop(now + 1.55);
+
+    // 4. Secondary double-detonation echo (second vehicle fuel tank)
+    setTimeout(() => {
+      if (this.muted || !this.ctx) return;
+      const t = this.ctx.currentTime;
+      const secOsc = this.ctx.createOscillator();
+      const secGain = this.ctx.createGain();
+      secOsc.type = 'triangle';
+      secOsc.frequency.setValueAtTime(92, t);
+      secOsc.frequency.exponentialRampToValueAtTime(28, t + 0.65);
+      secGain.gain.setValueAtTime(0.32, t);
+      secGain.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
+      secOsc.connect(secGain);
+      secGain.connect(this.ctx.destination);
+      secOsc.start(t);
+      secOsc.stop(t + 0.72);
+    }, 150);
+  }
+
   public dispose(): void {
     try {
       this.engineOsc1?.stop();

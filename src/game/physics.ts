@@ -45,6 +45,9 @@ export interface RacerState {
   aiLaneOffset: number;
   aiSkill: number;
   slipRatio: number;
+  wrongWay: boolean;
+  destroyed: boolean;
+  inShortcut: boolean;
 }
 
 export interface PlayerControlInput {
@@ -116,10 +119,14 @@ export function createRacerAtGrid(params: {
     aiLaneOffset: (col * 2.5),
     aiSkill: params.aiSkill ?? (0.9 + Math.random() * 0.1),
     slipRatio: 0,
+    wrongWay: false,
+    destroyed: false,
+    inShortcut: false,
   };
 }
 
 export function resetRacerToTrack(racer: RacerState, track: BuiltTrack): void {
+  if (racer.destroyed) return;
   const s = track.samples[racer.sampleIndex];
   racer.x = s.pos.x;
   racer.y = s.pos.y;
@@ -128,6 +135,8 @@ export function resetRacerToTrack(racer: RacerState, track: BuiltTrack): void {
   racer.vz = 0;
   racer.speedKmh = 0;
   racer.heading = s.heading;
+  racer.wrongWay = false;
+  racer.inShortcut = false;
 }
 
 export function computeAiControl(racer: RacerState, track: BuiltTrack, allRacers: RacerState[]): PlayerControlInput {
@@ -246,6 +255,15 @@ export function stepRacerPhysics(
   gripMultiplier = 1,
   autoPilot = false
 ): void {
+  if (racer.destroyed) {
+    racer.vx = 0;
+    racer.vz = 0;
+    racer.speedKmh = 0;
+    racer.nitroActive = false;
+    racer.braking = false;
+    racer.wrongWay = false;
+    return;
+  }
   const clampedDt = Math.min(dt, 0.05);
   const clampedGrip = THREE.MathUtils.clamp(gripMultiplier, 0.55, 1.1);
   const stats = racer.stats;
@@ -303,7 +321,7 @@ export function stepRacerPhysics(
   const nearest = track.findNearestSample(racer.x, racer.z, racer.sampleIndex);
   const halfRoad = track.meta.roadWidth / 2;
   const absLat = Math.abs(nearest.lateralOffset);
-  const onGravel = absLat > halfRoad + 0.6;
+  const onGravel = !racer.inShortcut && absLat > halfRoad + 0.6;
 
   // Top speed in m/s (1 m/s = 3.6 km/h; scale world units feel snappy: 1 unit = 1m, 75 m/s = 270 km/h)
   const spiceBoost = spiceActive ? Math.max(stats.nitroBoost * 1.08, 1.32) : 1.0;
@@ -379,34 +397,101 @@ export function stepRacerPhysics(
   racer.x += racer.vx * clampedDt;
   racer.z += racer.vz * clampedDt;
 
-  // Barrier / Auto-Pilot Track Limit Containment
-  const updatedNearest = track.findNearestSample(racer.x, racer.z, nearest.sample.index);
-  const barrierLimit = autoPilot ? Math.max(2.2, halfRoad - 0.85) : halfRoad + 3.2;
-  if (Math.abs(updatedNearest.lateralOffset) > barrierLimit) {
-    const sign = Math.sign(updatedNearest.lateralOffset);
-    const excess = Math.abs(updatedNearest.lateralOffset) - barrierLimit;
-    racer.x -= updatedNearest.sample.right.x * sign * excess;
-    racer.z -= updatedNearest.sample.right.z * sign * excess;
-    // Scrub outward velocity along normal
-    const vDotR = racer.vx * updatedNearest.sample.right.x + racer.vz * updatedNearest.sample.right.z;
-    if (vDotR * sign > 0) {
-      const bounceFactor = autoPilot || spiceActive ? 1.0 : 1.2;
-      racer.vx -= updatedNearest.sample.right.x * vDotR * bounceFactor;
-      racer.vz -= updatedNearest.sample.right.z * vDotR * bounceFactor;
+  // Turn 2 Turbo Dune Shortcut handling (when turbo is active & steering straight into dune)
+  const sc = track.shortcutCorridor;
+  let shortcutTargetY = 0;
+  let shortcutCompletedThisStep = false;
+  let shortcutProgress = 0;
+  if (sc && !autoPilot) {
+    const dx = racer.x - sc.entryPos.x;
+    const dz = racer.z - sc.entryPos.z;
+    const along = dx * sc.dir.x + dz * sc.dir.z;
+    const perp = dx * sc.right.x + dz * sc.right.z;
+    const headingIntoDune = nfx * sc.dir.x + nfz * sc.dir.z;
+    const turboPressed =
+      (input.nitro && racer.nitro > 1) ||
+      racer.nitroActive ||
+      racer.boostPadTimer > 0 ||
+      spiceActive;
+
+    if (!racer.inShortcut) {
+      if (
+        !racer.isBot &&
+        turboPressed &&
+        along >= -6 &&
+        along <= 28 &&
+        Math.abs(perp) <= sc.halfWidth &&
+        headingIntoDune > 0.35 &&
+        racer.progress >= 0.17 &&
+        racer.progress <= 0.33
+      ) {
+        racer.inShortcut = true;
+      }
     }
-    if (autoPilot) {
-      let headingDiff = updatedNearest.sample.heading - racer.heading;
-      while (headingDiff > Math.PI) headingDiff -= Math.PI * 2;
-      while (headingDiff < -Math.PI) headingDiff += Math.PI * 2;
-      racer.heading += headingDiff * (1 - Math.exp(-12 * clampedDt));
+
+    if (racer.inShortcut) {
+      const nearCheck = track.findNearestSample(racer.x, racer.z, nearest.sample.index);
+      if (along < 12 && Math.abs(nearCheck.lateralOffset) < halfRoad - 1 && headingIntoDune < 0.25) {
+        racer.inShortcut = false;
+      } else if (along >= sc.length - 3) {
+        racer.inShortcut = false;
+        shortcutCompletedThisStep = true;
+      } else if (along < -14) {
+        racer.inShortcut = false;
+      } else {
+        if (Math.abs(perp) > sc.halfWidth) {
+          const sign = Math.sign(perp);
+          const excess = Math.abs(perp) - sc.halfWidth;
+          racer.x -= sc.right.x * sign * excess;
+          racer.z -= sc.right.z * sign * excess;
+          const vDotR = racer.vx * sc.right.x + racer.vz * sc.right.z;
+          if (vDotR * sign > 0) {
+            racer.vx -= sc.right.x * vDotR * 1.05;
+            racer.vz -= sc.right.z * vDotR * 1.05;
+          }
+        }
+        const t = THREE.MathUtils.clamp(along / sc.length, 0, 1);
+        shortcutTargetY = THREE.MathUtils.lerp(sc.entryPos.y, sc.exitPos.y, t);
+        shortcutProgress = THREE.MathUtils.lerp(sc.entryProgress, sc.exitProgress, t);
+      }
     }
-    const wallRetention = autoPilot ? 0.99 : spiceActive ? 0.98 : 0.92;
-    racer.vx *= wallRetention;
-    racer.vz *= wallRetention;
+  } else {
+    racer.inShortcut = false;
+  }
+
+  // Barrier / Auto-Pilot Track Limit Containment (bypassed while driving through dune shortcut)
+  const hintForUpdate = shortcutCompletedThisStep && sc ? sc.exitSampleIndex : nearest.sample.index;
+  const updatedNearest = track.findNearestSample(racer.x, racer.z, hintForUpdate);
+
+  if (!racer.inShortcut) {
+    const barrierLimit = autoPilot ? Math.max(2.2, halfRoad - 0.85) : halfRoad + 3.2;
+    if (Math.abs(updatedNearest.lateralOffset) > barrierLimit) {
+      const sign = Math.sign(updatedNearest.lateralOffset);
+      const excess = Math.abs(updatedNearest.lateralOffset) - barrierLimit;
+      racer.x -= updatedNearest.sample.right.x * sign * excess;
+      racer.z -= updatedNearest.sample.right.z * sign * excess;
+      // Scrub outward velocity along normal
+      const vDotR = racer.vx * updatedNearest.sample.right.x + racer.vz * updatedNearest.sample.right.z;
+      if (vDotR * sign > 0) {
+        const bounceFactor = autoPilot || spiceActive ? 1.0 : 1.2;
+        racer.vx -= updatedNearest.sample.right.x * vDotR * bounceFactor;
+        racer.vz -= updatedNearest.sample.right.z * vDotR * bounceFactor;
+      }
+      if (autoPilot) {
+        let headingDiff = updatedNearest.sample.heading - racer.heading;
+        while (headingDiff > Math.PI) headingDiff -= Math.PI * 2;
+        while (headingDiff < -Math.PI) headingDiff += Math.PI * 2;
+        racer.heading += headingDiff * (1 - Math.exp(-12 * clampedDt));
+      }
+      const wallRetention = autoPilot ? 0.99 : spiceActive ? 0.98 : 0.92;
+      racer.vx *= wallRetention;
+      racer.vz *= wallRetention;
+    }
   }
 
   // Smooth ground height & visual suspension pitch/roll
-  racer.y = THREE.MathUtils.damp(racer.y, updatedNearest.sample.pos.y, 18, clampedDt);
+  const groundTargetY = racer.inShortcut ? shortcutTargetY : updatedNearest.sample.pos.y;
+  racer.y = THREE.MathUtils.damp(racer.y, groundTargetY, 18, clampedDt);
   const targetRoll = -input.steer * Math.min(1, absSpeed / 35) * 0.065;
   const targetPitch = (input.throttle * 0.03 - input.brake * 0.045) * (racer.nitroActive ? 1.4 : 1);
   racer.roll = THREE.MathUtils.damp(racer.roll, targetRoll, 10, clampedDt);
@@ -417,16 +502,21 @@ export function stepRacerPhysics(
 
   // Lap & Sector Checkpoints
   const prevProgress = racer.progress;
-  const newProgress = updatedNearest.sample.progress;
-  racer.sampleIndex = updatedNearest.sample.index;
+  const newProgress = racer.inShortcut ? shortcutProgress : updatedNearest.sample.progress;
+  if (!racer.inShortcut) {
+    racer.sampleIndex = updatedNearest.sample.index;
+  }
   racer.progress = newProgress;
 
+  if (racer.inShortcut || shortcutCompletedThisStep) {
+    racer.sectorFlags[0] = true;
+  }
   if (newProgress > 0.18 && newProgress < 0.35) racer.sectorFlags[0] = true;
   if (newProgress > 0.45 && newProgress < 0.62) racer.sectorFlags[1] = true;
   if (newProgress > 0.72 && newProgress < 0.9) racer.sectorFlags[2] = true;
 
   // Crossing finish line forward
-  if (!racer.finished && prevProgress > 0.85 && newProgress < 0.15) {
+  if (!racer.finished && !racer.inShortcut && prevProgress > 0.85 && newProgress < 0.15) {
     if (racer.sectorFlags[0] && racer.sectorFlags[1] && racer.sectorFlags[2]) {
       const lapTimeMs = raceElapsedMs - racer.lapStartMs;
       racer.lastLapMs = lapTimeMs;
@@ -450,6 +540,42 @@ export function stepRacerPhysics(
   racer.totalProgress = racer.finished
     ? totalLaps + 1 - (racer.finishTimeMs ?? raceElapsedMs) * 0.000001
     : (racer.lap - 1) + racer.progress;
+
+  // Detect whether the driver turned around and is driving the wrong way
+  const headingDot =
+    nfx * updatedNearest.sample.tangent.x + nfz * updatedNearest.sample.tangent.z;
+  const velocityDot =
+    racer.vx * updatedNearest.sample.tangent.x + racer.vz * updatedNearest.sample.tangent.z;
+  racer.wrongWay =
+    !racer.finished &&
+    !racer.inShortcut &&
+    headingDot < -0.25 &&
+    (velocityDot < -1.2 || racer.speedKmh >= 5);
+}
+
+export function findWrongWayCollisionPairs(racers: RacerState[]): Array<[RacerState, RacerState]> {
+  const pairs: Array<[RacerState, RacerState]> = [];
+  const crashDist = 2.85;
+  const crashDistSq = crashDist * crashDist;
+
+  for (let i = 0; i < racers.length; i++) {
+    const a = racers[i];
+    if (a.destroyed || a.finished) continue;
+    for (let j = i + 1; j < racers.length; j++) {
+      const b = racers[j];
+      if (b.destroyed || b.finished) continue;
+      if (!a.wrongWay && !b.wrongWay) continue;
+      if (Math.abs(a.y - b.y) > 2.6) continue;
+
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < crashDistSq) {
+        pairs.push([a, b]);
+      }
+    }
+  }
+  return pairs;
 }
 
 export function resolveCarCollisions(racers: RacerState[]): boolean {
@@ -461,6 +587,7 @@ export function resolveCarCollisions(racers: RacerState[]): boolean {
     for (let j = i + 1; j < racers.length; j++) {
       const a = racers[i];
       const b = racers[j];
+      if (a.destroyed || b.destroyed) continue;
       if (Math.abs(a.y - b.y) > 2.5) continue;
 
       const dx = b.x - a.x;

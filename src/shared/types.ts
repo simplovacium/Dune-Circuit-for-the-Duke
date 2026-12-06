@@ -59,6 +59,12 @@ export interface TrackRoadDecalMeta {
   text: string;
 }
 
+export interface TrackShortcutMeta {
+  entryProgress: number;
+  exitProgress: number;
+  halfWidth: number;
+}
+
 export interface CustomSignImageConfig {
   dataUrl: string;
   label?: string;
@@ -99,6 +105,7 @@ export interface TrackMeta {
   hasSandworm?: boolean;
   roadSigns?: TrackSignMeta[];
   roadDecals?: TrackRoadDecalMeta[];
+  shortcut?: TrackShortcutMeta;
   controlPoints: TrackPoint[];
   boostProgressPoints: number[]; // Normalized 0..1 positions along track
 }

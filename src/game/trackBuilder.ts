@@ -27,12 +27,26 @@ export interface SpiceCanisterNode {
   respawnTimer: number;
 }
 
+export interface ShortcutCorridor {
+  entryPos: THREE.Vector3;
+  exitPos: THREE.Vector3;
+  dir: THREE.Vector3;
+  right: THREE.Vector3;
+  length: number;
+  halfWidth: number;
+  entryProgress: number;
+  exitProgress: number;
+  entrySampleIndex: number;
+  exitSampleIndex: number;
+}
+
 export interface BuiltTrack {
   meta: TrackMeta;
   group: THREE.Group;
   samples: TrackSample[];
   boostPads: BoostPadZone[];
   spiceCanisters: SpiceCanisterNode[];
+  shortcutCorridor?: ShortcutCorridor;
   racingLineMesh: THREE.Mesh;
   findNearestSample: (x: number, z: number, hintIndex?: number) => {
     sample: TrackSample;
@@ -399,6 +413,35 @@ export function buildTrackScene(
 
   const halfW = meta.roadWidth / 2;
 
+  // 0. Optional Shortcut Corridor Metadata
+  let shortcutCorridor: ShortcutCorridor | undefined;
+  if (meta.shortcut) {
+    const entrySampleIndex = Math.floor(meta.shortcut.entryProgress * SAMPLE_COUNT) % SAMPLE_COUNT;
+    const exitSampleIndex = Math.floor(meta.shortcut.exitProgress * SAMPLE_COUNT) % SAMPLE_COUNT;
+    const entryS = samples[entrySampleIndex];
+    const exitS = samples[exitSampleIndex];
+    const dir = new THREE.Vector3(
+      exitS.pos.x - entryS.pos.x,
+      0,
+      exitS.pos.z - entryS.pos.z
+    );
+    const length = dir.length();
+    dir.normalize();
+    const right = new THREE.Vector3(-dir.z, 0, dir.x).normalize();
+    shortcutCorridor = {
+      entryPos: entryS.pos.clone(),
+      exitPos: exitS.pos.clone(),
+      dir,
+      right,
+      length,
+      halfWidth: meta.shortcut.halfWidth,
+      entryProgress: entryS.progress,
+      exitProgress: exitS.progress,
+      entrySampleIndex,
+      exitSampleIndex,
+    };
+  }
+
   // 1. Road Surface
   const asphaltTex = createAsphaltTexture(meta.isNight, maxAnisotropy);
   textures.push(asphaltTex);
@@ -505,6 +548,20 @@ export function buildTrackScene(
           Math.sin(vx * 0.015) * Math.cos(vz * 0.015) * (meta.id === 'desert' ? 18 : 12) +
           Math.sin(vx * 0.04 + vz * 0.03) * 4;
         h = nearestY - 0.65 + t * (meta.hasWater ? -3.5 + Math.max(0, ridge) * 0.5 : Math.abs(ridge));
+      }
+    }
+
+    // Keep shortcut floor smoothly leveled beneath the Turn 2 dune pass
+    if (shortcutCorridor) {
+      const dx = vx - shortcutCorridor.entryPos.x;
+      const dz = vz - shortcutCorridor.entryPos.z;
+      const along = dx * shortcutCorridor.dir.x + dz * shortcutCorridor.dir.z;
+      const perp = Math.abs(dx * shortcutCorridor.right.x + dz * shortcutCorridor.right.z);
+      if (along >= -10 && along <= shortcutCorridor.length + 10 && perp <= shortcutCorridor.halfWidth + 14) {
+        const st = THREE.MathUtils.clamp(along / shortcutCorridor.length, 0, 1);
+        const passY = THREE.MathUtils.lerp(shortcutCorridor.entryPos.y, shortcutCorridor.exitPos.y, st) - 0.35;
+        const blend = THREE.MathUtils.clamp((perp - shortcutCorridor.halfWidth) / 14, 0, 1);
+        h = THREE.MathUtils.lerp(passY, h, blend);
       }
     }
     posAttr.setY(i, h);
@@ -855,6 +912,109 @@ export function buildTrackScene(
     }
   }
 
+  // 6d. Turn 2 Pass-Through Dune Shortcut (sand pass curtain, flanking dune ridges & beacon markers)
+  if (shortcutCorridor) {
+    const sc = shortcutCorridor;
+    const scHeading = Math.atan2(-sc.dir.x, -sc.dir.z);
+    const midPos = new THREE.Vector3().lerpVectors(sc.entryPos, sc.exitPos, 0.52);
+
+    // Compacted golden desert sand trail leading straight through the dune
+    const trailGeo = new THREE.PlaneGeometry(sc.halfWidth * 1.35, sc.length);
+    trailGeo.rotateX(-Math.PI / 2);
+    geometries.push(trailGeo);
+    const trailMat = new THREE.MeshStandardMaterial({
+      color: 0xb97538,
+      roughness: 0.94,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    materials.push(trailMat);
+    const trailMesh = new THREE.Mesh(trailGeo, trailMat);
+    const trailMid = new THREE.Vector3().lerpVectors(sc.entryPos, sc.exitPos, 0.5);
+    trailMesh.position.set(trailMid.x, trailMid.y - 0.05, trailMid.z);
+    trailMesh.rotation.y = scHeading;
+    trailMesh.rotation.x = Math.atan2(sc.exitPos.y - sc.entryPos.y, sc.length);
+    group.add(trailMesh);
+
+    // Sculpted flanking dunes + central pass-through sand dune mound at midPos
+    const centerDuneGeo = new THREE.ConeGeometry(16, 13.5, 7);
+    centerDuneGeo.scale(1.25, 1.0, 0.88);
+    const flankDuneGeo = new THREE.ConeGeometry(18, 17, 7);
+    flankDuneGeo.scale(1.35, 1.0, 1.15);
+    geometries.push(centerDuneGeo, flankDuneGeo);
+
+    const passDuneMat = new THREE.MeshStandardMaterial({
+      color: 0xd98f46,
+      roughness: 0.9,
+      metalness: 0.03,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false,
+    });
+    const flankDuneMat = new THREE.MeshStandardMaterial({
+      color: 0xc98242,
+      roughness: 0.92,
+      metalness: 0.02,
+    });
+    materials.push(passDuneMat, flankDuneMat);
+
+    const centerDune = new THREE.Mesh(centerDuneGeo, passDuneMat);
+    centerDune.position.set(midPos.x, midPos.y + 5.6, midPos.z);
+    centerDune.rotation.y = scHeading;
+    group.add(centerDune);
+
+    for (const side of [-1, 1]) {
+      const flank = new THREE.Mesh(flankDuneGeo, flankDuneMat);
+      flank.position
+        .copy(midPos)
+        .addScaledVector(sc.right, side * (sc.halfWidth + 13.5));
+      flank.position.y = midPos.y + 7.2;
+      flank.rotation.y = scHeading + side * 0.4;
+      group.add(flank);
+    }
+
+    // Subtle amber beacons at Turn 2 shortcut entrance + glowing cyan boost arrow strip
+    const markerPillarGeo = new THREE.CylinderGeometry(0.28, 0.45, 5.2, 8);
+    markerPillarGeo.translate(0, 2.6, 0);
+    const markerTipGeo = new THREE.OctahedronGeometry(0.55, 0);
+    markerTipGeo.translate(0, 5.6, 0);
+    geometries.push(markerPillarGeo, markerTipGeo);
+
+    const markerPillarMat = new THREE.MeshStandardMaterial({
+      color: 0x3b2a1c,
+      roughness: 0.6,
+      metalness: 0.5,
+    });
+    const markerTipMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 1.8,
+      roughness: 0.2,
+    });
+    materials.push(markerPillarMat, markerTipMat);
+
+    for (const side of [-1, 1]) {
+      const gatePos = new THREE.Vector3()
+        .copy(sc.entryPos)
+        .addScaledVector(sc.dir, 14)
+        .addScaledVector(sc.right, side * (sc.halfWidth - 1.5));
+      const post = new THREE.Mesh(markerPillarGeo, markerPillarMat);
+      const tip = new THREE.Mesh(markerTipGeo, markerTipMat);
+      post.position.set(gatePos.x, gatePos.y - 0.2, gatePos.z);
+      tip.position.set(gatePos.x, gatePos.y - 0.2, gatePos.z);
+      group.add(post, tip);
+    }
+
+    // Cyan turbo-arrow pad hinting straight entry into the dune
+    const scArrow = new THREE.Mesh(boostGeo, boostMat);
+    const arrowPos = new THREE.Vector3().copy(sc.entryPos).addScaledVector(sc.dir, 14);
+    scArrow.position.set(arrowPos.x, sc.entryPos.y + 0.08, arrowPos.z);
+    scArrow.rotation.y = scHeading;
+    group.add(scArrow);
+  }
+
   // 7. InstancedMesh Scenery Props placed safely outside track corridors
   const propLocations: { x: number; y: number; z: number; scale: number; rot: number }[] = [];
   const clearanceSq = Math.pow(halfW + 9, 2);
@@ -875,6 +1035,15 @@ export function buildTrackScene(
         if (dx * dx + dz * dz < clearanceSq) {
           safe = false;
           break;
+        }
+      }
+      if (safe && shortcutCorridor) {
+        const dx = px - shortcutCorridor.entryPos.x;
+        const dz = pz - shortcutCorridor.entryPos.z;
+        const along = dx * shortcutCorridor.dir.x + dz * shortcutCorridor.dir.z;
+        const perp = Math.abs(dx * shortcutCorridor.right.x + dz * shortcutCorridor.right.z);
+        if (along >= -12 && along <= shortcutCorridor.length + 12 && perp <= shortcutCorridor.halfWidth + 16) {
+          safe = false;
         }
       }
       if (safe) {
@@ -1104,6 +1273,7 @@ export function buildTrackScene(
     samples,
     boostPads,
     spiceCanisters,
+    shortcutCorridor,
     racingLineMesh,
     findNearestSample,
     dispose: () => {

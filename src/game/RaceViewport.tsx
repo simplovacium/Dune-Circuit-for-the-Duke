@@ -19,6 +19,7 @@ import {
   applyAutoPilotAssist,
   computeAiControl,
   createRacerAtGrid,
+  findWrongWayCollisionPairs,
   resetRacerToTrack,
   resolveCarCollisions,
   stepRacerPhysics,
@@ -44,6 +45,8 @@ export interface HudSnapshot {
   hitsLanded: number;
   autoPilot: boolean;
   sandwormWarning: boolean;
+  wrongWay: boolean;
+  destroyed: boolean;
   lap: number;
   totalLaps: number;
   position: number;
@@ -65,6 +68,7 @@ export interface HudSnapshot {
     x: number;
     z: number;
     finished: boolean;
+    wrecked?: boolean;
     finishTimeMs: number | null;
     bestLapMs: number | null;
     color: string;
@@ -94,6 +98,7 @@ interface RaceViewportProps {
   raceSessionId: number;
   cameraMode: CameraViewMode;
   paused: boolean;
+  slowMotion?: boolean;
   multiplayerRoom: MultiplayerRoomState | null;
   clientId: string | null;
   multiplayerCountdown: number | null;
@@ -108,9 +113,12 @@ interface RaceViewportProps {
     totalRaceMs: number;
     position: number;
     standings: HudSnapshot['standings'];
+    wrecked?: boolean;
+    wreckReason?: string;
   }) => void;
   onCycleCamera: () => void;
   onTogglePause: () => void;
+  onToggleSlowMotion?: () => void;
 }
 
 // Pre-allocated math helpers (zero GC inside animation loop)
@@ -171,6 +179,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
   raceSessionId,
   cameraMode,
   paused,
+  slowMotion = false,
   multiplayerRoom,
   clientId,
   multiplayerCountdown,
@@ -183,6 +192,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
   onRaceFinish,
   onCycleCamera,
   onTogglePause,
+  onToggleSlowMotion,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sandstormLayerRef = useRef<HTMLDivElement | null>(null);
@@ -203,6 +213,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     raceSessionId,
     cameraMode,
     paused,
+    slowMotion,
     multiplayerRoom,
     clientId,
     multiplayerCountdown,
@@ -220,6 +231,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     raceSessionId,
     cameraMode,
     paused,
+    slowMotion,
     multiplayerRoom,
     clientId,
     multiplayerCountdown,
@@ -231,6 +243,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     onRaceFinish,
     onCycleCamera,
     onTogglePause,
+    onToggleSlowMotion,
   });
   callbacksRef.current = {
     sendWs,
@@ -238,6 +251,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     onRaceFinish,
     onCycleCamera,
     onTogglePause,
+    onToggleSlowMotion,
   };
 
   useEffect(() => {
@@ -597,6 +611,194 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
       });
     }
 
+    // Epic Explosion FX Pools (zero GC during active race)
+    const explosionLight = new THREE.PointLight(0xff7722, 0, 75, 1.4);
+    scene.add(explosionLight);
+
+    const EXPLOSION_CORE_COUNT = 4;
+    const expCoreGeo = new THREE.SphereGeometry(1, 18, 14);
+    const expShockGeo = new THREE.RingGeometry(0.65, 1.0, 36);
+    expShockGeo.rotateX(-Math.PI / 2);
+    const expScorchGeo = new THREE.CircleGeometry(3.4, 24);
+    expScorchGeo.rotateX(-Math.PI / 2);
+    const expScorchMat = new THREE.MeshBasicMaterial({
+      color: 0x111111,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    });
+
+    interface ExplosionCoreSlot {
+      active: boolean;
+      age: number;
+      maxAge: number;
+      x: number;
+      y: number;
+      z: number;
+      coreMesh: THREE.Mesh;
+      coreMat: THREE.MeshBasicMaterial;
+      fireMesh: THREE.Mesh;
+      fireMat: THREE.MeshBasicMaterial;
+      shockMesh: THREE.Mesh;
+      shockMat: THREE.MeshBasicMaterial;
+      scorchMesh: THREE.Mesh;
+    }
+    const explosionCores: ExplosionCoreSlot[] = [];
+    for (let i = 0; i < EXPLOSION_CORE_COUNT; i++) {
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xfff3c4,
+        transparent: true,
+        opacity: 1,
+      });
+      const fireMat = new THREE.MeshBasicMaterial({
+        color: 0xff5a12,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const shockMat = new THREE.MeshBasicMaterial({
+        color: 0xffb347,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const coreMesh = new THREE.Mesh(expCoreGeo, coreMat);
+      const fireMesh = new THREE.Mesh(expCoreGeo, fireMat);
+      const shockMesh = new THREE.Mesh(expShockGeo, shockMat);
+      const scorchMesh = new THREE.Mesh(expScorchGeo, expScorchMat);
+      coreMesh.visible = false;
+      fireMesh.visible = false;
+      shockMesh.visible = false;
+      scorchMesh.visible = false;
+      scene.add(coreMesh, fireMesh, shockMesh, scorchMesh);
+      explosionCores.push({
+        active: false,
+        age: 0,
+        maxAge: 1.5,
+        x: 0,
+        y: 0,
+        z: 0,
+        coreMesh,
+        coreMat,
+        fireMesh,
+        fireMat,
+        shockMesh,
+        shockMat,
+        scorchMesh,
+      });
+    }
+
+    const EXPLOSION_PLUME_COUNT = 48;
+    const expPlumeGeo = new THREE.IcosahedronGeometry(0.95, 1);
+    interface ExplosionPlumeSlot {
+      active: boolean;
+      age: number;
+      maxAge: number;
+      x: number;
+      y: number;
+      z: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      baseScale: number;
+      isFire: boolean;
+      mesh: THREE.Mesh;
+      mat: THREE.MeshBasicMaterial;
+    }
+    const explosionPlumes: ExplosionPlumeSlot[] = [];
+    for (let i = 0; i < EXPLOSION_PLUME_COUNT; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xff6a00,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const mesh = new THREE.Mesh(expPlumeGeo, mat);
+      mesh.visible = false;
+      scene.add(mesh);
+      explosionPlumes.push({
+        active: false,
+        age: 0,
+        maxAge: 1.8,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        baseScale: 1,
+        isFire: true,
+        mesh,
+        mat,
+      });
+    }
+
+    const EXPLOSION_DEBRIS_COUNT = 52;
+    const expDebrisPanelGeo = new THREE.BoxGeometry(0.95, 0.16, 0.65);
+    const expDebrisTireGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.3, 12);
+    expDebrisTireGeo.rotateZ(Math.PI / 2);
+    const expDebrisEmberGeo = new THREE.BoxGeometry(0.32, 0.32, 0.32);
+    const expDebrisPanelMat = new THREE.MeshStandardMaterial({
+      color: 0x1b1d22,
+      roughness: 0.65,
+      metalness: 0.55,
+    });
+    const expDebrisTireMat = new THREE.MeshStandardMaterial({
+      color: 0x121214,
+      roughness: 0.88,
+      metalness: 0.12,
+    });
+    const expDebrisEmberMat = new THREE.MeshBasicMaterial({ color: 0xff7b1c });
+
+    interface ExplosionDebrisSlot {
+      active: boolean;
+      age: number;
+      maxAge: number;
+      x: number;
+      y: number;
+      z: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      rx: number;
+      ry: number;
+      rz: number;
+      mesh: THREE.Mesh;
+    }
+    const explosionDebris: ExplosionDebrisSlot[] = [];
+    for (let i = 0; i < EXPLOSION_DEBRIS_COUNT; i++) {
+      const kind = i % 5;
+      const geo =
+        kind === 0
+          ? expDebrisTireGeo
+          : kind === 1 || kind === 2
+            ? expDebrisEmberGeo
+            : expDebrisPanelGeo;
+      const mat =
+        kind === 0
+          ? expDebrisTireMat
+          : kind === 1 || kind === 2
+            ? expDebrisEmberMat
+            : expDebrisPanelMat;
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.visible = false;
+      scene.add(mesh);
+      explosionDebris.push({
+        active: false,
+        age: 0,
+        maxAge: 2.8,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rx: 0,
+        ry: 0,
+        rz: 0,
+        mesh,
+      });
+    }
+
     // Dynamic state containers
     let activeShowroomCar: CarModelRig | null = null;
     let showroomVehicleSignature = '';
@@ -619,6 +821,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     let localCountdownPhase: number | null = null;
     let raceStarted = false;
     let raceElapsedMs = 0;
+    let raceVisualTime = 0;
     let hudEmitTimer = 0;
     let wsEmitTimer = 0;
     let finishReported = false;
@@ -626,6 +829,10 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
     let lapBannerTimer = 0;
     let lastMpCountdown: number | null = null;
     let pointerFireQueued = false;
+    let cameraShakeIntensity = 0;
+    let wreckFinishTimer: number | null = null;
+    let wreckReasonText: string | null = null;
+    let wreckSmokeAccum = 0;
 
     // Sandworm runtime state
     let wormPhase: 'idle' | 'warning' | 'crossing' | 'retreating' = 'idle';
@@ -650,9 +857,12 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
       if (propsRef.current.sceneMode === 'race') {
         if (code === 'KeyC') callbacksRef.current.onCycleCamera();
         if (code === 'Escape') callbacksRef.current.onTogglePause();
+        if (code === 'KeyT' && !e.repeat) callbacksRef.current.onToggleSlowMotion?.();
         if (code === 'KeyR' && activeTrack) {
           const playerEntry = raceCars.find((c) => c.state.isPlayer);
-          if (playerEntry) resetRacerToTrack(playerEntry.state, activeTrack);
+          if (playerEntry && !playerEntry.state.destroyed) {
+            resetRacerToTrack(playerEntry.state, activeTrack);
+          }
         }
       }
     };
@@ -807,6 +1017,227 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
       for (const slot of wormSpicePool) {
         slot.active = false;
         slot.group.visible = false;
+      }
+    }
+
+    function clearExplosions() {
+      explosionLight.intensity = 0;
+      cameraShakeIntensity = 0;
+      wreckFinishTimer = null;
+      wreckReasonText = null;
+      wreckSmokeAccum = 0;
+      for (const c of explosionCores) {
+        c.active = false;
+        c.coreMesh.visible = false;
+        c.fireMesh.visible = false;
+        c.shockMesh.visible = false;
+        c.scorchMesh.visible = false;
+      }
+      for (const p of explosionPlumes) {
+        p.active = false;
+        p.mesh.visible = false;
+      }
+      for (const d of explosionDebris) {
+        d.active = false;
+        d.mesh.visible = false;
+      }
+    }
+
+    function spawnExplosionPlume(
+      x: number,
+      y: number,
+      z: number,
+      vx: number,
+      vy: number,
+      vz: number,
+      baseScale: number,
+      isFire: boolean,
+      maxAge: number
+    ) {
+      let chosen = explosionPlumes.find((p) => !p.active);
+      if (!chosen) chosen = explosionPlumes[Math.floor(Math.random() * explosionPlumes.length)];
+      chosen.active = true;
+      chosen.age = 0;
+      chosen.maxAge = maxAge;
+      chosen.x = x;
+      chosen.y = y;
+      chosen.z = z;
+      chosen.vx = vx;
+      chosen.vy = vy;
+      chosen.vz = vz;
+      chosen.baseScale = baseScale;
+      chosen.isFire = isFire;
+      chosen.mat.color.setHex(isFire ? (Math.random() < 0.45 ? 0xffc83d : 0xff5a12) : 0x262626);
+      chosen.mat.opacity = isFire ? 0.94 : 0.78;
+      chosen.mesh.position.set(x, y, z);
+      chosen.mesh.scale.setScalar(baseScale);
+      chosen.mesh.visible = true;
+    }
+
+    function triggerEpicVehicleExplosion(x: number, y: number, z: number) {
+      let core = explosionCores.find((c) => !c.active);
+      if (!core) core = explosionCores[0];
+      core.active = true;
+      core.age = 0;
+      core.maxAge = 1.6;
+      core.x = x;
+      core.y = y;
+      core.z = z;
+      core.coreMesh.position.set(x, y + 1.0, z);
+      core.coreMesh.scale.setScalar(0.8);
+      core.coreMat.opacity = 1;
+      core.coreMesh.visible = true;
+
+      core.fireMesh.position.set(x, y + 1.2, z);
+      core.fireMesh.scale.setScalar(1.2);
+      core.fireMat.opacity = 0.95;
+      core.fireMesh.visible = true;
+
+      core.shockMesh.position.set(x, y + 0.18, z);
+      core.shockMesh.scale.setScalar(1.0);
+      core.shockMat.opacity = 0.95;
+      core.shockMesh.visible = true;
+
+      core.scorchMesh.position.set(x, y + 0.06, z);
+      core.scorchMesh.visible = true;
+
+      explosionLight.position.set(x, y + 4.5, z);
+      explosionLight.intensity = 30;
+      cameraShakeIntensity = 1.25;
+
+      // Launch billowing fireballs & thick smoke plumes
+      for (let i = 0; i < 20; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 2.5 + Math.random() * 9.5;
+        const isFire = i < 12;
+        spawnExplosionPlume(
+          x + (Math.random() - 0.5) * 1.6,
+          y + 0.7 + Math.random() * 1.4,
+          z + (Math.random() - 0.5) * 1.6,
+          Math.cos(ang) * spd,
+          (isFire ? 5.5 : 4.2) + Math.random() * 11,
+          Math.sin(ang) * spd,
+          0.9 + Math.random() * 1.45,
+          isFire,
+          1.3 + Math.random() * 1.2
+        );
+      }
+
+      // Launch 24 tumbling 3D debris pieces (wheels, twisted chassis panels, embers)
+      let spawnedDebris = 0;
+      for (const slot of explosionDebris) {
+        if (slot.active) continue;
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 6 + Math.random() * 20;
+        slot.active = true;
+        slot.age = 0;
+        slot.maxAge = 2.4 + Math.random() * 0.8;
+        slot.x = x + (Math.random() - 0.5) * 1.4;
+        slot.y = y + 0.8 + Math.random() * 0.9;
+        slot.z = z + (Math.random() - 0.5) * 1.4;
+        slot.vx = Math.cos(ang) * spd;
+        slot.vy = 11 + Math.random() * 17;
+        slot.vz = Math.sin(ang) * spd;
+        slot.rx = (Math.random() - 0.5) * 16;
+        slot.ry = (Math.random() - 0.5) * 16;
+        slot.rz = (Math.random() - 0.5) * 16;
+        slot.mesh.position.set(slot.x, slot.y, slot.z);
+        slot.mesh.visible = true;
+        spawnedDebris += 1;
+        if (spawnedDebris >= 24) break;
+      }
+    }
+
+    function updateExplosionFx(simDt: number, realDt: number) {
+      if (explosionLight.intensity > 0.01) {
+        explosionLight.intensity = THREE.MathUtils.damp(explosionLight.intensity, 0, 4.5, realDt);
+      } else {
+        explosionLight.intensity = 0;
+      }
+
+      if (cameraShakeIntensity > 0.005) {
+        cameraShakeIntensity = THREE.MathUtils.damp(cameraShakeIntensity, 0, 3.8, realDt);
+      } else {
+        cameraShakeIntensity = 0;
+      }
+
+      for (const c of explosionCores) {
+        if (!c.active) continue;
+        c.age += simDt;
+        const t = Math.min(1, c.age / c.maxAge);
+        const coreScale = 0.8 + Math.sin(Math.min(1, t * 3.2) * Math.PI * 0.5) * 5.2;
+        c.coreMesh.scale.setScalar(coreScale);
+        c.coreMat.opacity = Math.max(0, 1 - t * 2.5);
+        c.coreMesh.visible = c.coreMat.opacity > 0.01;
+
+        const fireScale = 1.4 + t * 8.2;
+        c.fireMesh.scale.set(fireScale, fireScale * 1.25, fireScale);
+        c.fireMesh.position.y = c.y + 1.2 + t * 5.4;
+        c.fireMat.opacity = Math.max(0, 0.92 * (1 - t * 1.15));
+        c.fireMesh.visible = c.fireMat.opacity > 0.01;
+
+        const shockScale = 1.2 + t * 26;
+        c.shockMesh.scale.setScalar(shockScale);
+        c.shockMat.opacity = Math.max(0, 0.95 * (1 - t * 1.45));
+        c.shockMesh.visible = c.shockMat.opacity > 0.01;
+
+        if (c.age >= c.maxAge) {
+          c.active = false;
+        }
+      }
+
+      for (const p of explosionPlumes) {
+        if (!p.active) continue;
+        p.age += simDt;
+        const t = p.age / p.maxAge;
+        if (t >= 1) {
+          p.active = false;
+          p.mesh.visible = false;
+          continue;
+        }
+        p.vy += 3.2 * simDt; // Buoyant thermal rise
+        p.vx *= 1 - Math.min(0.8, 1.4 * simDt);
+        p.vz *= 1 - Math.min(0.8, 1.4 * simDt);
+        p.x += p.vx * simDt;
+        p.y += p.vy * simDt;
+        p.z += p.vz * simDt;
+        p.mesh.position.set(p.x, p.y, p.z);
+        p.mesh.scale.setScalar(p.baseScale * (1 + t * 2.8));
+        if (p.isFire && t > 0.38) {
+          p.mat.color.setHex(0x2a2623);
+        }
+        p.mat.opacity = Math.max(0, (p.isFire ? 0.9 : 0.72) * (1 - t));
+      }
+
+      for (const d of explosionDebris) {
+        if (!d.active) continue;
+        d.age += simDt;
+        if (d.age >= d.maxAge) {
+          d.active = false;
+          d.mesh.visible = false;
+          continue;
+        }
+        d.vy -= 26 * simDt;
+        d.x += d.vx * simDt;
+        d.y += d.vy * simDt;
+        d.z += d.vz * simDt;
+
+        const groundY = activeTrack
+          ? activeTrack.findNearestSample(d.x, d.z).sample.pos.y + 0.22
+          : 0.22;
+        if (d.y < groundY) {
+          d.y = groundY;
+          d.vy = Math.abs(d.vy) * 0.44;
+          d.vx *= 0.72;
+          d.vz *= 0.72;
+          d.rx *= 0.75;
+          d.rz *= 0.75;
+        }
+
+        d.mesh.position.set(d.x, d.y, d.z);
+        d.mesh.rotation.x += d.rx * simDt;
+        d.mesh.rotation.y += d.ry * simDt;
+        d.mesh.rotation.z += d.rz * simDt;
       }
     }
 
@@ -971,10 +1402,12 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
       clearRaceCars();
       clearProjectiles();
       clearSandwormAndDrops();
+      clearExplosions();
       combatEventsRef.current.length = 0;
       pointerFireQueued = false;
 
       raceElapsedMs = 0;
+      raceVisualTime = 0;
       finishReported = false;
       lapBannerText = null;
       lapBannerTimer = 0;
@@ -1143,6 +1576,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
         sandPoints.visible = false;
         clearProjectiles();
         clearSandwormAndDrops();
+        clearExplosions();
         combatEventsRef.current.length = 0;
         pointerFireQueued = false;
         syncSandstormOverlay(0, false);
@@ -1222,11 +1656,15 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
         }
 
         const isPaused = p.paused && p.raceMode === 'singleplayer';
+        const simDt = isPaused ? 0 : p.slowMotion ? dt * 0.2 : dt;
+        if (!isPaused) {
+          raceVisualTime += simDt;
+        }
 
         // Countdown handling
         if (!raceStarted && !isPaused) {
           if (p.raceMode === 'singleplayer') {
-            localCountdownTimer -= dt;
+            localCountdownTimer -= simDt;
             const phase = Math.ceil(localCountdownTimer);
             if (phase !== localCountdownPhase && phase >= 1 && phase <= 3) {
               localCountdownPhase = phase;
@@ -1261,8 +1699,8 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           }
         }
 
-        if (lapBannerTimer > 0) {
-          lapBannerTimer -= dt;
+        if (lapBannerTimer > 0 && !isPaused) {
+          lapBannerTimer -= simDt;
           if (lapBannerTimer <= 0) lapBannerText = null;
         }
 
@@ -1273,7 +1711,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           if (playerEntry?.state.finished) {
             sandstormActive = false;
           } else {
-            sandstormCooldown -= dt;
+            sandstormCooldown -= simDt;
             if (sandstormCooldown <= 0) {
               sandstormActive = !sandstormActive;
               sandstormCooldown = sandstormActive
@@ -1285,7 +1723,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             sandstormIntensity,
             sandstormActive ? 1 : 0,
             sandstormActive ? 1.35 : 1.05,
-            dt
+            simDt
           );
           if (!sandstormActive && sandstormIntensity < 0.003) {
             sandstormIntensity = 0;
@@ -1294,7 +1732,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
 
         applyEnvironmentForMode('race', p.trackId, sandstormIntensity);
         syncSandstormOverlay(sandstormIntensity, true);
-        updateSandParticles(isPaused ? 0 : dt, sandstormIntensity);
+        updateSandParticles(simDt, sandstormIntensity);
 
         const stormGripMultiplier = 1 - sandstormIntensity * 0.24;
 
@@ -1311,22 +1749,22 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           for (const canister of activeTrack.spiceCanisters) {
             if (canister.respawnTimer > 0) {
               if (raceStarted && !isPaused) {
-                canister.respawnTimer = Math.max(0, canister.respawnTimer - dt);
+                canister.respawnTimer = Math.max(0, canister.respawnTimer - simDt);
                 if (canister.respawnTimer <= 0) {
                   canister.mesh.visible = true;
                 }
               }
             } else {
               canister.mesh.visible = true;
-              canister.mesh.rotation.y += dt * 1.85;
+              canister.mesh.rotation.y += simDt * 1.85;
               canister.mesh.position.y =
-                canister.baseY + Math.sin(elapsedTotal * 3.4 + canister.id) * 0.18;
+                canister.baseY + Math.sin(raceVisualTime * 3.4 + canister.id) * 0.18;
             }
           }
         }
 
         if (raceStarted && !isPaused && activeTrack) {
-          raceElapsedMs += dt * 1000;
+          raceElapsedMs += simDt * 1000;
           const allStates = raceCars.map((c) => c.state);
 
           // Step local cars (player + non-remote AI bots)
@@ -1343,11 +1781,12 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
               input = applyAutoPilotAssist(entry.state, input, activeTrack);
             }
 
+            const wasInShortcut = entry.state.inShortcut;
             stepRacerPhysics(
               entry.state,
               input,
               activeTrack,
-              dt,
+              simDt,
               raceElapsedMs,
               p.totalLaps,
               (racer, lapTimeMs, finished) => {
@@ -1366,6 +1805,11 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
               stormGripMultiplier,
               useAutoPilot
             );
+            if (!wasInShortcut && entry.state.inShortcut && entry.state.isPlayer) {
+              audioEngine.playSpicePickup();
+              lapBannerText = 'DUNE SHORTCUT · STRAIGHT THROUGH!';
+              lapBannerTimer = 1.8;
+            }
 
             // Check Spice Harvest canister collection
             if (!entry.state.finished) {
@@ -1452,8 +1896,8 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
                 entry.state.nitroActive = pkt.nitroActive;
                 entry.state.spiceTimer = pkt.spiceActive ? 0.5 : 0;
                 entry.state.flatTireTimer = pkt.flatTire ? 0.5 : 0;
-                entry.state.muzzleFlashTimer = Math.max(0, entry.state.muzzleFlashTimer - dt);
-                entry.state.wheelSpin += ((pkt.speedKmh / 3.6) * dt) / 0.36;
+                entry.state.muzzleFlashTimer = Math.max(0, entry.state.muzzleFlashTimer - simDt);
+                entry.state.wheelSpin += ((pkt.speedKmh / 3.6) * simDt) / 0.36;
               }
             }
           }
@@ -1536,15 +1980,15 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
 
             // Tick per-car worm hit cooldowns
             for (const [cid, cd] of wormCarHitCooldowns.entries()) {
-              if (cd <= dt) wormCarHitCooldowns.delete(cid);
-              else wormCarHitCooldowns.set(cid, cd - dt);
+              if (cd <= simDt) wormCarHitCooldowns.delete(cid);
+              else wormCarHitCooldowns.set(cid, cd - simDt);
             }
 
             if (wormPhase === 'idle') {
               wormGroup.visible = false;
               wormWarningRing.visible = false;
               if (isAuthority && (!playerEntry || !playerEntry.state.finished)) {
-                wormTimer -= dt;
+                wormTimer -= simDt;
                 if (wormTimer <= 0) {
                   const baseIdx = playerEntry ? playerEntry.state.sampleIndex : 0;
                   const spawnIdx = (baseIdx + 44 + Math.floor(Math.random() * 20)) % sampleCount;
@@ -1563,10 +2007,10 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             } else if (wormPhase === 'warning') {
               const sample = activeTrack.samples[wormSampleIndex];
               wormWarningRing.visible = true;
-              const pulse = 1 + 0.22 * Math.sin(elapsedTotal * 12);
+              const pulse = 1 + 0.22 * Math.sin(raceVisualTime * 12);
               wormWarningRing.scale.setScalar(pulse);
               wormWarningRing.position.set(sample.pos.x, sample.pos.y + 0.12, sample.pos.z);
-              wormTimer -= dt;
+              wormTimer -= simDt;
               if (wormTimer <= 0) {
                 wormPhase = 'crossing';
                 wormTimer = 2.15;
@@ -1588,12 +2032,12 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
                 const segLat = headLat - i * 2.95 * wormDirection;
                 const edgeSink = Math.max(0, Math.abs(segLat) - 18.5) * 0.34;
                 const slitherY =
-                  1.95 + Math.sin(i * 0.48 + elapsedTotal * 13.5) * 0.78 - edgeSink;
+                  1.95 + Math.sin(i * 0.48 + raceVisualTime * 13.5) * 0.78 - edgeSink;
                 seg.lat = segLat;
                 seg.yOffset = slitherY;
                 seg.group.position.set(segLat, slitherY, 0);
                 seg.group.rotation.y = wormDirection > 0 ? 0 : Math.PI;
-                seg.group.rotation.x = Math.sin(elapsedTotal * 7.5 + i * 0.42) * 0.16;
+                seg.group.rotation.x = Math.sin(raceVisualTime * 7.5 + i * 0.42) * 0.16;
                 seg.group.visible = slitherY > -4.2;
               }
 
@@ -1643,7 +2087,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
                 }
               }
 
-              wormTimer -= dt;
+              wormTimer -= simDt;
               if (wormTimer <= 0) {
                 wormPhase = 'idle';
                 wormGroup.visible = false;
@@ -1653,13 +2097,13 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
               const sample = activeTrack.samples[wormSampleIndex];
               wormGroup.position.copy(sample.pos);
               wormGroup.rotation.y = sample.heading;
-              wormRetreatProgress += dt * 1.9;
+              wormRetreatProgress += simDt * 1.9;
               const sink = wormRetreatProgress * 9.5;
               for (let i = 0; i < WORM_SEGMENT_COUNT; i++) {
                 const seg = wormSegments[i];
                 seg.group.position.y = seg.yOffset - sink;
               }
-              wormTimer -= dt;
+              wormTimer -= simDt;
               if (wormTimer <= 0) {
                 wormPhase = 'idle';
                 wormGroup.visible = false;
@@ -1670,13 +2114,13 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             // Animate & collect Worm-Dropped Spice Nitro deposits
             for (const drop of wormSpicePool) {
               if (!drop.active) continue;
-              drop.life -= dt;
+              drop.life -= simDt;
               if (drop.life <= 0) {
                 drop.active = false;
                 drop.group.visible = false;
                 continue;
               }
-              drop.mound.rotation.y += dt * 2.2;
+              drop.mound.rotation.y += simDt * 2.2;
               for (const entry of raceCars) {
                 const st = entry.state;
                 if (entry.isRemote || st.finished) continue;
@@ -1703,14 +2147,14 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           // Advance blaster bolts and evaluate hits
           for (const slot of projectilePool) {
             if (!slot.active) continue;
-            slot.life -= dt;
+            slot.life -= simDt;
             if (slot.life <= 0) {
               slot.active = false;
               slot.mesh.visible = false;
               continue;
             }
-            slot.x += slot.vx * dt;
-            slot.z += slot.vz * dt;
+            slot.x += slot.vx * simDt;
+            slot.z += slot.vz * simDt;
             const nearest = activeTrack.findNearestSample(slot.x, slot.z);
             slot.y = nearest.sample.pos.y + 0.65;
             slot.mesh.position.set(slot.x, slot.y, slot.z);
@@ -1826,6 +2270,59 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             }
           }
 
+          const allActiveStates = raceCars.map((c) => c.state);
+          const fatalPairs = findWrongWayCollisionPairs(allActiveStates);
+          for (const [carA, carB] of fatalPairs) {
+            carA.destroyed = true;
+            carB.destroyed = true;
+            carA.finished = true;
+            carB.finished = true;
+            carA.wrongWay = false;
+            carB.wrongWay = false;
+            carA.vx = 0;
+            carA.vz = 0;
+            carA.speedKmh = 0;
+            carA.nitroActive = false;
+            carB.vx = 0;
+            carB.vz = 0;
+            carB.speedKmh = 0;
+            carB.nitroActive = false;
+
+            triggerEpicVehicleExplosion(carA.x, carA.y, carA.z);
+            triggerEpicVehicleExplosion(carB.x, carB.y, carB.z);
+            audioEngine.playEpicExplosion();
+
+            if (carA.isPlayer || carB.isPlayer) {
+              const otherName = carA.isPlayer ? carB.name : carA.name;
+              lapBannerText = 'WRONG-WAY CRASH · RACE OVER!';
+              lapBannerTimer = 3.0;
+              wreckReasonText = `Head-on wrong-way collision with ${otherName}`;
+              if (wreckFinishTimer === null) {
+                wreckFinishTimer = 2.4;
+              }
+            }
+          }
+
+          // Emit lingering smoke & embers from destroyed wreckage
+          wreckSmokeAccum += simDt;
+          if (wreckSmokeAccum >= 0.08) {
+            wreckSmokeAccum = 0;
+            for (const entry of raceCars) {
+              if (!entry.state.destroyed) continue;
+              spawnExplosionPlume(
+                entry.state.x + (Math.random() - 0.5) * 1.4,
+                entry.state.y + 0.6,
+                entry.state.z + (Math.random() - 0.5) * 1.4,
+                (Math.random() - 0.5) * 1.8,
+                3.2 + Math.random() * 2.5,
+                (Math.random() - 0.5) * 1.8,
+                1.05,
+                Math.random() < 0.28,
+                1.5
+              );
+            }
+          }
+
           const localSimStates = raceCars.filter((c) => !c.isRemote).map((c) => c.state);
           if (resolveCarCollisions(localSimStates)) {
             audioEngine.playBump();
@@ -1886,22 +2383,26 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           }
         }
 
+        updateExplosionFx(simDt, dt);
+
         // Sync 3D car meshes, wheels, blasters & Spice Shield
         for (const entry of raceCars) {
           const st = entry.state;
+          entry.rig.root.visible = !st.destroyed;
+          if (st.destroyed) continue;
           entry.rig.root.position.set(st.x, st.y, st.z);
           entry.rig.root.rotation.y = st.heading;
           entry.rig.bodyGroup.rotation.x = st.pitch;
           entry.rig.bodyGroup.rotation.z =
             st.roll + (st.flatTireTimer > 0 ? st.flatSide * 0.085 : 0);
           entry.rig.bodyGroup.position.y =
-            st.flatTireTimer > 0 ? Math.sin(elapsedTotal * 38) * 0.045 : 0;
+            st.flatTireTimer > 0 ? Math.sin(raceVisualTime * 38) * 0.045 : 0;
           entry.rig.nitroFlames.visible = st.nitroActive;
           entry.rig.muzzleFlashes.visible = st.muzzleFlashTimer > 0;
           entry.rig.taillightMat.emissiveIntensity = st.braking ? 3.5 : 1.4;
           entry.rig.shieldShell.visible = st.spiceTimer > 0;
           if (st.spiceTimer > 0) {
-            entry.rig.shieldShell.rotation.y += dt * 1.6;
+            entry.rig.shieldShell.rotation.y += simDt * 1.6;
           }
 
           for (const fw of entry.rig.frontWheels) {
@@ -1926,7 +2427,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           );
 
           audioEngine.updateDrive({
-            active: raceStarted && !isPaused && !ps.finished,
+            active: raceStarted && !isPaused && !ps.finished && !ps.destroyed,
             speedRatio,
             rpmRatio,
             nitroActive: ps.nitroActive,
@@ -1937,11 +2438,12 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
           const targetFov =
             (p.cameraMode === 'hood' ? 68 : 58) +
             speedRatio * 12 +
-            (ps.nitroActive ? 6 : 0);
+            (ps.nitroActive ? 6 : 0) +
+            (ps.destroyed ? 10 : 0);
           camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 7, dt);
           camera.updateProjectionMatrix();
 
-          if (p.cameraMode === 'hood') {
+          if (p.cameraMode === 'hood' && !ps.destroyed) {
             _camTargetPos
               .set(ps.x, ps.y + 1.38, ps.z)
               .addScaledVector(_forwardVec, 0.45);
@@ -1952,17 +2454,27 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             _currentLookAt.lerp(_camLookAt, 1 - Math.exp(-26 * dt));
             camera.lookAt(_currentLookAt);
           } else {
-            const dist = p.cameraMode === 'far' ? 12.5 : 8.6;
-            const height = p.cameraMode === 'far' ? 4.8 : 3.35;
+            const dist = ps.destroyed ? 15.5 : p.cameraMode === 'far' ? 12.5 : 8.6;
+            const height = ps.destroyed ? 6.2 : p.cameraMode === 'far' ? 4.8 : 3.35;
             _camTargetPos
               .set(ps.x, ps.y + height, ps.z)
               .addScaledVector(_forwardVec, -dist);
             _camLookAt
               .set(ps.x, ps.y + 1.15, ps.z)
-              .addScaledVector(_forwardVec, 8);
+              .addScaledVector(_forwardVec, ps.destroyed ? 1.5 : 8);
             camera.position.lerp(_camTargetPos, 1 - Math.exp(-11 * dt));
             _currentLookAt.lerp(_camLookAt, 1 - Math.exp(-14 * dt));
             camera.lookAt(_currentLookAt);
+          }
+
+          if (cameraShakeIntensity > 0.005) {
+            camera.position.x += (Math.random() - 0.5) * cameraShakeIntensity;
+            camera.position.y += (Math.random() - 0.5) * cameraShakeIntensity * 0.8;
+            camera.position.z += (Math.random() - 0.5) * cameraShakeIntensity;
+          }
+
+          if (wreckFinishTimer !== null && !isPaused) {
+            wreckFinishTimer = Math.max(0, wreckFinishTimer - dt);
           }
 
           // Follow shadow light with player car
@@ -1975,6 +2487,8 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
             hudEmitTimer = 0;
 
             const sorted = [...raceCars].sort((a, b) => {
+              if (a.state.destroyed && !b.state.destroyed) return 1;
+              if (!a.state.destroyed && b.state.destroyed) return -1;
               if (a.state.finished && b.state.finished) {
                 return (a.state.finishTimeMs ?? 0) - (b.state.finishTimeMs ?? 0);
               }
@@ -1994,6 +2508,7 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
               x: c.state.x,
               z: c.state.z,
               finished: c.state.finished,
+              wrecked: c.state.destroyed,
               finishTimeMs: c.state.finishTimeMs,
               bestLapMs: c.state.bestLapMs,
               color: c.state.vehicle.primaryColor,
@@ -2014,6 +2529,8 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
               hitsLanded: ps.hitsLanded,
               autoPilot: autoPilotActive,
               sandwormWarning: wormPhase === 'warning' || wormPhase === 'crossing',
+              wrongWay: ps.wrongWay,
+              destroyed: ps.destroyed,
               lap: ps.lap,
               totalLaps: p.totalLaps,
               position: playerRank,
@@ -2030,7 +2547,17 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
 
             callbacksRef.current.onHudUpdate(snapshot);
 
-            if (ps.finished && !finishReported) {
+            if (ps.destroyed && wreckFinishTimer !== null && wreckFinishTimer <= 0 && !finishReported) {
+              finishReported = true;
+              callbacksRef.current.onRaceFinish({
+                bestLapMs: ps.bestLapMs ?? raceElapsedMs,
+                totalRaceMs: raceElapsedMs,
+                position: playerRank,
+                standings,
+                wrecked: true,
+                wreckReason: wreckReasonText ?? 'Head-on wrong-way collision destroyed both vehicles',
+              });
+            } else if (ps.finished && !ps.destroyed && !finishReported) {
               finishReported = true;
               callbacksRef.current.onRaceFinish({
                 bestLapMs: ps.bestLapMs ?? ps.finishTimeMs ?? raceElapsedMs,
@@ -2119,6 +2646,31 @@ export const RaceViewport: React.FC<RaceViewportProps> = ({
       wormSpiceHaloGeo.dispose();
       wormSpiceMoundMat.dispose();
       wormSpiceHaloMat.dispose();
+      scene.remove(explosionLight);
+      for (const c of explosionCores) {
+        scene.remove(c.coreMesh, c.fireMesh, c.shockMesh, c.scorchMesh);
+        c.coreMat.dispose();
+        c.fireMat.dispose();
+        c.shockMat.dispose();
+      }
+      expCoreGeo.dispose();
+      expShockGeo.dispose();
+      expScorchGeo.dispose();
+      expScorchMat.dispose();
+      for (const p of explosionPlumes) {
+        scene.remove(p.mesh);
+        p.mat.dispose();
+      }
+      expPlumeGeo.dispose();
+      for (const d of explosionDebris) {
+        scene.remove(d.mesh);
+      }
+      expDebrisPanelGeo.dispose();
+      expDebrisTireGeo.dispose();
+      expDebrisEmberGeo.dispose();
+      expDebrisPanelMat.dispose();
+      expDebrisTireMat.dispose();
+      expDebrisEmberMat.dispose();
       envTexture.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
